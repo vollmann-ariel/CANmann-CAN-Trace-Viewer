@@ -954,7 +954,7 @@
         <div class="block-body">
           <label class="dropzone" id="logDrop">
             <div><strong>Choose a file</strong> or drag it here</div>
-            <div style="margin-top:2px;font-size:10.5px">.csv (CANmann format) or .asc (Vector ASCII)</div>
+            <div style="margin-top:2px;font-size:10.5px">.csv (CANmann format), .asc (Vector ASCII) or .txt (DG Diagnostics)</div>
             <input type="file" id="logInput" accept=".csv,.asc,.txt" />
           </label>
           <div class="file-pill-list" id="logList"></div>
@@ -1452,7 +1452,47 @@
     return trace;
   }
 
+  // DG Diagnostics (DG Technologies, RP1210): cada mensaje son 2 líneas — una cabecera
+  // "Rx J1939 TS=[..] Chan=[..] PGN=[..] P=[..] SRC=[..] DST=[..] HOW=[..] DL=[..]" y otra
+  // "\tDATA-HEX[XX][XX]...". Formato sin documentación pública: los campos se infirieron de archivos
+  // reales, salvo la composición del id de 29 bits, que es J1939 estándar. TS se asume en ms.
+  // La herramienta reensambla el Transport Protocol ella misma (HOW=BAM/RTS, DL > 8) pero reporta
+  // P=0 en esas filas, así que su id armado no sirve para buscar en el DBC — ver resolveReassembledIds.
+  const DGD_FIELD_RES = {};
+  for (const name of ["TS", "Chan", "PGN", "P", "SRC", "DST", "HOW", "DL"]) DGD_FIELD_RES[name] = new RegExp("\\s" + name + "=\\[\\s*([^\\]|]*)");
+  function parseDGDLog(text) {
+    const trace = [];
+    let head = null;
+    for (const line of text.split(/\r?\n/)) {
+      if (line.startsWith("Rx ") || line.startsWith("Tx ")) {
+        const f = {};
+        for (const name in DGD_FIELD_RES) { const m = DGD_FIELD_RES[name].exec(line); f[name] = m ? m[1].trim() : null; }
+        // El último registro de un archivo recortado puede quedar sin campos: se descarta.
+        head = f.TS !== null && f.Chan !== null && f.PGN !== null && f.P !== null && f.SRC !== null && f.DL !== null ? { dir: line.slice(0, 2), f } : null;
+        continue;
+      }
+      if (!head || !/^\s*DATA-HEX/.test(line)) continue;
+      const { dir, f } = head;
+      head = null;
+      const dlc = parseInt(f.DL, 10);
+      const byteTokens = line.match(/\[[0-9A-Fa-f]{2}\]/g) || [];
+      if (byteTokens.length < dlc) continue; // DATA-HEX cortado a mitad de archivo
+      const bytes = byteTokens.slice(0, dlc).map((tok) => parseInt(tok.slice(1, 3), 16));
+      const pgn = parseInt(f.PGN, 10), prio = parseInt(f.P, 10), src = parseInt(f.SRC, 10);
+      // PDU2 (PF >= 240): el PGN ya trae PS en el byte bajo. PDU1: el byte bajo del PGN viene en 0 y la
+      // dirección destino va aparte en DST.
+      const isPdu2 = ((pgn >> 8) & 0xff) >= 240;
+      const id = ((prio << 26) | (isPdu2 ? pgn << 8 : ((pgn & 0x3ff00) << 8) | ((parseInt(f.DST, 10) & 0xff) << 8)) | src) >>> 0;
+      const row = { t: parseInt(f.TS, 10) / 1000, channel: parseInt(f.Chan, 10), dir, id, ext: true, dlc, data: Uint8Array.from(bytes) };
+      if (f.HOW && f.HOW !== "N/A") { row.reassembledPgn = pgn; row.rawId = id; }
+      trace.push(row);
+    }
+    return trace;
+  }
+
   function detectAndParseLog(fileName, text) {
+    // El sniff va antes que la extensión: un DGD-Datalog.txt iría si no al parser ASC y daría 0 mensajes en silencio.
+    if (/^#Program_ID=DG Technologies|^(Rx|Tx) J1939 TS=\[/m.test(text.slice(0, 4096))) return parseDGDLog(text);
     const lower = fileName.toLowerCase();
     if (lower.endsWith(".csv")) return parseCSVLog(text);
     if (lower.endsWith(".asc") || lower.endsWith(".txt")) return parseASCLog(text);
@@ -1509,7 +1549,7 @@
   const ROW_H = 25;
   const el = (id) => document.getElementById(id);
 
-  const APP_VERSION = "7.18.0";
+  const APP_VERSION = "7.19.0";
   const UPDATE_CHECK_URL = "https://raw.githubusercontent.com/vollmann-ariel/CANmann-CAN-Trace-Viewer/main/can_viewer.html";
   const CURRENT_FILE_NAME = decodeURIComponent(location.pathname.split("/").pop() || "") || "can_viewer.html";
 
@@ -1983,7 +2023,20 @@
   }
 
   /* ---------- message index / stats ---------- */
+  // Los mensajes que DG Diagnostics ya reensambló (ver parseDGDLog) llegan con P=0, mientras el DBC declara
+  // la prioridad real (casi siempre 6): se buscan por PGN + SA, como buildTpReassembly, y se les reescribe
+  // el id. Se rehace en cada recomputeAll porque cambiar el DBC de un bus cambia el resultado.
+  function resolveReassembledIds() {
+    for (const r of state.trace) {
+      if (r.reassembledPgn === undefined) continue;
+      const entry = state.channelDbc[normalizeChannel(r.channel)];
+      const msg = entry ? resolveMessageByPgn(entry.dbc, r.reassembledPgn, r.rawId & 0xff) : null;
+      r.id = msg ? msg.id : r.rawId;
+    }
+  }
+
   function recomputeAll() {
+    resolveReassembledIds();
     buildFastPacketReassembly();
     buildTpReassembly(); // antes de buildMessageIndex(): esta última agrega entradas virtuales para los mensajes reensamblados
     buildPrevSameIdIndex();
@@ -2089,7 +2142,8 @@
       const key = r.channel + ":" + r.id;
       const idxEntry = state.msgIndex.get(key);
       const msg = idxEntry ? idxEntry.msg : null;
-      if (!msg || msg.dlc <= 8 || r.data.length === 0) continue;
+      // Una fila reensamblada por la herramienta de captura ya es el payload completo: su byte 0 no es un encabezado Fast Packet.
+      if (!msg || msg.dlc <= 8 || r.data.length === 0 || r.reassembledPgn !== undefined) continue;
       const b0 = r.data[0], seq = b0 >> 5, frameIdx = b0 & 0x1f;
       const cur = inProgress.get(key);
       if (frameIdx === 0) {

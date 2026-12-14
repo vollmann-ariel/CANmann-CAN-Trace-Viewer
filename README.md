@@ -59,6 +59,7 @@ It's a single self-contained HTML file (`can_viewer.html`) — no install, no bu
 |---|---|
 | DBC | Windows-1252, standard syntax (`BO_`, `SG_`, `VAL_`, `CM_`), including extended/cascaded multiplexing (`SG_MUL_VAL_`) and floating-point signals (`SIG_VALTYPE_`) |
 | Log | `.csv` (`Timestamp,CAN_ID,DLC,Data`) or `.asc` (Vector ASCII, multi-channel) |
+| Log | `.txt` from DG Diagnostics (DG Technologies / DPA adapters, J1939) — detected by its content, not its extension. Messages the tool already reassembled (BAM/RTS) are matched to the DBC by PGN + source address, since the tool doesn't record their real priority |
 
 Bit-level decoding (Intel/Motorola, signed values, multiplexing, multi-frame reassembly — NMEA2000 Fast Packet and J1939 Transport Protocol — and truncation of messages that still exceed a single captured frame) was validated against [`cantools`](https://github.com/cantools/cantools) before the first version shipped, and against real production DBC files since.
 
@@ -67,4 +68,5 @@ The app checks its own GitHub repo on startup and shows a banner if a newer vers
 ## Known limitations
 
 - Doesn't read raw `.blf` binary files — Vector BLF uses compressed containers in a proprietary format. Convert to `.csv` or `.asc` first (for example with `python-can`).
+- The DG Diagnostics log format isn't publicly documented; its fields (e.g. `TS` in milliseconds) were inferred from real captures. Each CAN channel there has its own timestamp counter that drifts from the others, so in a multi-channel DG file the order of rows across channels isn't reliable (single-channel files are fine).
 - Built for desktop Chrome/Edge; not optimized for mobile.
